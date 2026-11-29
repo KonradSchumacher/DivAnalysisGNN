@@ -23,7 +23,7 @@ def _offdiag_valid(rho: torch.Tensor) -> torch.Tensor:
 class CorrelationRegressionLoss(nn.Module):
     """Variante 1: rho_hat = a*cos + b (a, b lernbar) gegen rho; optional im Fisher-z-Raum."""
 
-    def __init__(self, fisher: bool = True, learn_affine: bool = True, eps: float = 1e-4):
+    def __init__(self, fisher: bool = False, learn_affine: bool = False, eps: float = 1e-4):
         super().__init__()
         self.fisher, self.eps = fisher, eps
         self.a = nn.Parameter(torch.tensor(1.0), requires_grad=learn_affine)

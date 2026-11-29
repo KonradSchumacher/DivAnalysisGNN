@@ -117,7 +117,6 @@ class EnrichmentBlock(nn.Module):
         h = h + self.drop(self.ffn(self.norm_ffn(h))) # Das Kontexttualisierte Firmenembedding wird dann nochmal durch ein FFN geschickt umd die Zusammenhänge rauszuarbeiten. Die überarbeitete version wird dann wieder auf die kontextualisierte addiert.
         return h, attn # Gibt nun das kontextualisierte Embedding und die Attention Scores zurück.
 
-
 class ContextEnrichedEmbedder(nn.Module):
     def __init__(self, cfg: ModelConfig, node_type, node_entity, node_country):
         super().__init__()

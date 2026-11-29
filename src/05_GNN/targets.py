@@ -58,7 +58,7 @@ def residualize_returns(R: torch.Tensor, method: Method = "ew_market",
     return resid.masked_fill(~valid, float("nan"))
 
 
-def corr_from_residuals(E: torch.Tensor, min_obs: int = 20) -> torch.Tensor:
+def corr_from_residuals(E: torch.Tensor, min_obs: int = 8) -> torch.Tensor:
     """
     E: (T, B) Residual-Returns (NaN erlaubt). Gibt (B, B) Korrelation zurueck;
     Paare mit weniger als min_obs Beobachtungen (je Firma) werden NaN.
