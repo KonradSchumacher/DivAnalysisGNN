@@ -108,7 +108,104 @@ class DistanceMetrics:
 
 ###########################################################################################################################################
 class PortfolioSelection:
+    
 
+
+    @staticmethod
+    def select_consensus_core_portfolio(
+        embeddings: np.ndarray,
+        entities: list,
+        available_companies: list,
+        n_assets: int = 30,
+        n_consensus_runs: int = 50,
+        subsample_frac: float = 0.8,
+        core_k_neighbors: int = 10,
+        base_method: Literal["kmeans", "agglomerative"] = "kmeans",
+        random_state: Optional[int] = 42,
+        use_cosine: bool = True,
+        center_embeddings: bool = True,
+    ) -> list:
+        """
+        Bildet über `n_consensus_runs` Subsamples (jeweils `subsample_frac` der Firmen)
+        eine Co-Association-Matrix C_ij, clustert die Konsens-Distanz D_ij = 1 - C_ij
+        deterministisch via Average-Linkage und wählt pro Cluster den Density-Core-Medoid.
+        """
+        embeddings = np.asarray(embeddings, dtype=float)
+        emb_df = pd.DataFrame(embeddings, index=list(entities))
+
+        valid_companies = [c for c in emb_df.index if c in set(available_companies)]
+        if len(valid_companies) < n_assets:
+            raise ValueError(f"Nur {len(valid_companies)} Firmen verfügbar, aber {n_assets} angefordert.")
+
+        sub_emb = emb_df.loc[valid_companies]
+        X = sub_emb.values.copy()
+        N = len(X)
+
+        # 1. Vorverarbeitung (identisch zu select_density_core_portfolio)
+        if center_embeddings:
+            X = X - X.mean(axis=0, keepdims=True)
+        if use_cosine:
+            norms = np.linalg.norm(X, axis=1, keepdims=True)
+            norms[norms == 0] = 1.0
+            X = X / norms
+
+        # 2. Co-Association-Zähler initialisieren
+        rng = np.random.default_rng(random_state)
+        co_assoc = np.zeros((N, N), dtype=np.float32)
+        co_sampled = np.zeros((N, N), dtype=np.float32)
+        sub_size = max(n_assets + 1, int(round(N * subsample_frac)))
+
+        for run in range(n_consensus_runs):
+            sub_idx = rng.choice(N, size=sub_size, replace=False)
+            X_sub = X[sub_idx]
+
+            if base_method == "kmeans":
+                labels = KMeans(
+                    n_clusters=n_assets,
+                    init="k-means++",
+                    n_init=5,
+                    random_state=int(rng.integers(0, 1_000_000)),
+                ).fit_predict(X_sub)
+            else:
+                labels = AgglomerativeClustering(n_clusters=n_assets, linkage="ward").fit_predict(X_sub)
+
+            # Paare im Subsample zählen (vektorisiert)
+            same_cluster = (labels[:, None] == labels[None, :]).astype(np.float32)
+            co_assoc[np.ix_(sub_idx, sub_idx)] += same_cluster
+            co_sampled[np.ix_(sub_idx, sub_idx)] += 1.0
+
+        # 3. Konsens-Ähnlichkeit & Konsens-Distanz berechnen
+        C = np.divide(co_assoc, co_sampled, out=np.zeros_like(co_assoc), where=co_sampled > 0)
+        np.fill_diagonal(C, 1.0)
+        D = 1.0 - C
+
+        # 4. Finales deterministisches Clustering auf der Konsens-Distanzmatrix
+        final_labels = AgglomerativeClustering(
+            n_clusters=n_assets,
+            metric="precomputed",
+            linkage="average",
+        ).fit_predict(D)
+
+        # 5. Density-Core-Medoid pro Cluster anhand der Konsens-Distanz D bestimmen
+        selected = []
+        for cluster_id in range(n_assets):
+            members_idx = np.where(final_labels == cluster_id)[0]
+            m_size = len(members_idx)
+            if m_size == 0:
+                continue
+            if m_size == 1:
+                selected.append(sub_emb.index[members_idx[0]])
+                continue
+
+            D_cluster = D[np.ix_(members_idx, members_idx)]
+            k_eff = min(core_k_neighbors, m_size - 1)
+            sorted_dists = np.sort(D_cluster, axis=1)[:, 1 : k_eff + 1]
+            mean_knn_dist = sorted_dists.mean(axis=1)
+
+            core_local_idx = members_idx[np.argmin(mean_knn_dist)]
+            selected.append(sub_emb.index[core_local_idx])
+
+        return selected
 
     @staticmethod
     def select_density_core_portfolio(
@@ -331,30 +428,44 @@ class PortfolioSelection:
             norms[norms == 0] = 1.0  # Nullvektoren defensiv abfangen
             X = X / norms
 
-        kmeans = KMeans(n_clusters=n_assets, init='k-means++', random_state=random_state, n_init=100)
+        kmeans = KMeans(n_clusters=n_assets, init='k-means++', random_state=random_state, n_init=10)
         cluster_labels = kmeans.fit_predict(X)
 
-        cluster_pools = []
+        cluster_pools_medoid = []
+        cluster_pools_density = []
+        core_k = 10
         for cluster_id in range(n_assets):
             members_idx = np.where(cluster_labels == cluster_id)[0]
-            if len(members_idx) == 0:
+            m_size = len(members_idx)
+            if m_size == 0:
                 continue
-
+            X_c = X[members_idx]
+            # 1. Bisheriger Zentroid-Medoid
             centroid = kmeans.cluster_centers_[cluster_id]
-            dists_to_centroid = np.linalg.norm(X[members_idx] - centroid, axis=1)
+            dists_to_centroid = np.linalg.norm(X_c - centroid, axis=1)
+            nearest_medoid = np.argsort(dists_to_centroid)[:n_per_cluster]
+            cluster_pools_medoid.append(sub_emb.index[members_idx[nearest_medoid]].tolist())
+            if m_size == 1:
+                cluster_pools_density.append(sub_emb.index[members_idx[:1]].tolist())
+            else:
+                dist_mat = cdist(X_c, X_c, metric="euclidean")
+                k_eff = min(core_k, m_size - 1)
+                mean_knn = np.sort(dist_mat, axis=1)[:, 1 : k_eff + 1].mean(axis=1)
+                nearest_density = np.argsort(mean_knn)[:n_per_cluster]
+                cluster_pools_density.append(sub_emb.index[members_idx[nearest_density]].tolist())
 
-            nearest_order = np.argsort(dists_to_centroid)[:n_per_cluster]
-            medoid_local_idxs = members_idx[nearest_order]
-            cluster_pools.append(sub_emb.index[medoid_local_idxs].tolist())
 
-        if len(cluster_pools) < n_assets:
+        if len(cluster_pools_medoid) < n_assets:
             raise ValueError(
-                f"Nur {len(cluster_pools)} von {n_assets} Clustern waren nicht-leer."
+                f"Nur {len(cluster_pools_medoid)} von {n_assets} Clustern waren nicht-leer."
             )
 
         if n_per_cluster == 1:
-            return [pool[0] for pool in cluster_pools]
-        return cluster_pools
+            return (
+                [pool[0] for pool in cluster_pools_medoid],
+                [pool[0] for pool in cluster_pools_density],
+            )
+        return cluster_pools_medoid, cluster_pools_density
     @staticmethod
     def pick_best_return_per_cluster(
         cluster_pools: list[list],
@@ -408,10 +519,8 @@ class PortfolioSelection:
     ) -> list:
         """
         Wählt n_assets Firmen mittels Hierarchischem / Agglomerative Clustering.
-        
         Wählt pro Cluster das Medoid (den repräsentativsten Datenpunkt mit dem 
         minimalen kumulierten Abstand zu allen anderen Cluster-Mitgliedern).
-        
         use_cosine: Verwendet Cosine Distance als Metrik für das Hierarchische Clustering.
                     Andernfalls wird Euklidische Distanz verwendet.
         linkage: Linkage-Kriterium ('average', 'complete', 'single').
@@ -421,47 +530,50 @@ class PortfolioSelection:
 
         valid_companies = [c for c in emb_df.index if c in set(available_companies)]
         if len(valid_companies) < n_assets:
-            raise ValueError(
-                f"Nur {len(valid_companies)} übereinstimmende Unternehmen verfügbar, "
-                f"aber {n_assets} angefordert."
-            )
-
+            raise ValueError(f"Nur {len(valid_companies)} übereinstimmende Unternehmen verfügbar, " f"aber {n_assets} angefordert.")
         sub_emb = emb_df.loc[valid_companies]
         if sub_emb.index.duplicated().any():
             raise ValueError("Doppelte EntityCodes in embeddings/entities gefunden.")
 
         X = sub_emb.values
-
-        # Distanzmatrix berechnen
+            
         if use_cosine:
-            dist_matrix = cosine_similarity(X)
-        else:
-            dist_matrix = euclidean_distances(X)
-
+            norms = np.linalg.norm(X, axis=1, keepdims=True)
+            norms[norms == 0] = 1.0  # Nullvektoren defensiv abfangen
+            X = X / norms
+        
         clustering = AgglomerativeClustering(
             n_clusters=n_assets,
-            metric="precomputed",
+            metric="euclidean",
             linkage=linkage,
         )
-        cluster_labels = clustering.fit_predict(dist_matrix)
-
-        selected = []
+        cluster_labels = clustering.fit_predict(X)
+        core_k = 10
+        selected_medoid, selected_density = [], []
         for cluster_id in range(n_assets):
             members_idx = np.where(cluster_labels == cluster_id)[0]
-            if len(members_idx) == 0:
+            m_size = len(members_idx)
+            if m_size == 0:
                 continue
-
+            sub_dists = euclidean_distances(X[members_idx])
             # Medoid bestimmen: Punkt mit minimaler Distanzsumme zu allen Cluster-Mitgliedern
-            sub_dists = dist_matrix[np.ix_(members_idx, members_idx)]
-            medoid_local_idx = members_idx[np.argmin(sub_dists.sum(axis=1))]
-            selected.append(sub_emb.index[medoid_local_idx])
 
-        if len(selected) < n_assets:
+            medoid_local_idx = members_idx[np.argmin(sub_dists.sum(axis=1))]
+            selected_medoid.append(sub_emb.index[medoid_local_idx])
+            if m_size == 1:
+                selected_density.append(sub_emb.index[members_idx[0]])
+            else:
+                k_eff = min(core_k, m_size - 1)
+                mean_knn = np.sort(sub_dists, axis=1)[:, 1 : k_eff + 1].mean(axis=1)
+                density_local_idx = members_idx[np.argmin(mean_knn)]
+                selected_density.append(sub_emb.index[density_local_idx])
+
+        if len(selected_medoid) < n_assets:
             raise ValueError(
-                f"Nur {len(selected)} von {n_assets} Clustern waren nicht-leer - "
+                f"Nur {len(selected_medoid)} von {n_assets} Clustern waren nicht-leer - "
                 "ungewöhnlich, ggf. n_assets relativ zur verfügbaren Firmenzahl zu hoch."
             )
-        return selected
+        return selected_medoid, selected_density
 
     @staticmethod
     def select_gmm_diverse_portfolio(

@@ -74,6 +74,33 @@ class ReturnLoss(nn.Module):
             return F.mse_loss(pred[ok], target[ok])
         return F.huber_loss(pred[ok], target[ok], delta=self.delta)
 
+class ReturnLossIC(nn.Module):
+    """Hilfsziel: Querschnitts-Return je Firma ('mse', 'huber' oder 'ic' = 1 - Pearson-IC)."""
+
+    def __init__(self, mode: str = "ic", huber_delta: Optional[float] = None, eps: float = 1e-8):
+        super().__init__()
+        self.mode = mode
+        self.delta = huber_delta
+        self.eps = eps
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        pred_f, target_f = pred.float(), target.float()
+        ok = torch.isfinite(target_f) & torch.isfinite(pred_f)
+        if ok.sum() < 2:
+            return pred_f.sum() * 0.0
+
+        p, t = pred_f[ok], target_f[ok]
+
+        if self.mode == "ic":
+            p_c = p - p.mean()
+            t_c = t - t.mean()
+            denom = torch.sqrt((p_c.pow(2).sum() + self.eps) * (t_c.pow(2).sum() + self.eps))
+            ic = (p_c * t_c).sum() / denom
+            return 1.0 - ic
+
+        if self.delta is None:
+            return F.mse_loss(p, t)
+        return F.huber_loss(p, t, delta=self.delta)
 
 class MultiTaskLoss(nn.Module):
     """L = L_corr + lambda * L_ret   (statisch)   oder   Uncertainty Weighting nach Kendall et al."""

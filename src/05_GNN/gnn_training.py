@@ -7,7 +7,7 @@ def split_batch(batch: Batch, chunk_size: int = 1200) -> list[Batch]:
     B = batch.firm_x.size(0)
     if B <= chunk_size:
         return [batch]
-    perm = torch.randperm(B)
+    perm = torch.randperm(B, device=batch.firm_x.device)
     chunks = []
     for start in range(0, B, chunk_size):
         idx = perm[start : start + chunk_size]
@@ -42,15 +42,14 @@ def train_gnn(model, criterion, optimizer, train_batches, val_batches, device, s
             optimizer.zero_grad(set_to_none=True)
             month_loss = 0.0
 
-            for ch in chunks:
-                b = ch.to(device)
+            for b in chunks:
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     out = model(b)
                 out_fp32 = {k: (v.float() if torch.is_tensor(v) else v) for k, v in out.items()}
                 loss, _ = criterion(out_fp32, b)
                 (loss / n_chunks).backward()
                 month_loss += loss.item() / n_chunks
-                del b, out, out_fp32, loss  # VRAM sofort freigeben
+                del out, out_fp32, loss  # VRAM sofort freigeben
 
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -64,14 +63,13 @@ def train_gnn(model, criterion, optimizer, train_batches, val_batches, device, s
         with torch.no_grad():
             for val_batch in val_batches:
                 v_chunks = split_batch(val_batch, chunk_size)
-                for v_ch in v_chunks:
-                    b = v_ch.to(device)
+                for b in v_chunks:
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                         out = model(b)
                     out_fp32 = {k: (v.float() if torch.is_tensor(v) else v) for k, v in out.items()}
                     v_loss, _ = criterion(out_fp32, b)
                     val_loss_sum += v_loss.item() / len(v_chunks)
-                    del b, out, out_fp32, v_loss
+                    del out, out_fp32, v_loss
 
         avg_val_loss = val_loss_sum / len(val_batches)
         history["train_loss"].append(avg_train_loss)
