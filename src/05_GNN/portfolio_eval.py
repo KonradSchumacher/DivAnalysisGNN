@@ -673,3 +673,113 @@ class DiversificationAnalysis:
             "weighted_avg_volatility_annual": weighted_vol_sum,
             "selected_tickers": selected_tickers,
         }
+    def metrics(
+    returns: pd.DataFrame,
+    tickers: list,
+    risk_free_rate: float = 0.0,
+    ):
+        selected_tickers = list(tickers)
+        actual_num_assets = len(selected_tickers)
+
+        portfolio_returns = returns[selected_tickers]
+
+        # Kovarianzmatrix (Σ) und Einzelvolatilitäten (σ) auf Jahresbasis (52 Wochen)
+        cov_matrix_annual = portfolio_returns.cov() * 52
+        volatilities_annual = portfolio_returns.std() * np.sqrt(52)
+
+        # Gleichgewichtung (1 / N)
+        weights = np.ones(actual_num_assets) / actual_num_assets
+
+        # Gewichtiges Mittel der Einzelvolatilitäten (Zähler)
+        weighted_vol_sum = np.dot(weights, volatilities_annual)
+
+        # Portfolio-Gesamtvolatilität (Nenner)
+        portfolio_variance = np.dot(weights.T, np.dot(cov_matrix_annual, weights))
+        portfolio_volatility = np.sqrt(portfolio_variance)
+
+        # Diversification Ratio
+        div_ratio = weighted_vol_sum / portfolio_volatility
+
+        # --- Neu: Portfolio-Zeitreihe (wöchentlich, bei Rebalancing auf 1/N bzw. konstanten Gewichten) ---
+        # Falls fehlende Einzelwerte vorkommen, werden Gewichte der handelbaren Titel pro Woche renormiert
+        valid_mask = portfolio_returns.notna()
+        dynamic_weights = valid_mask.div(valid_mask.sum(axis=1), axis=0).fillna(0.0)
+        port_weekly_ret = (portfolio_returns.fillna(0.0) * dynamic_weights).sum(axis=1)
+
+        # Annualisierte Rendite (geometrisch / CAGR über T Wochen)
+        n_weeks = len(port_weekly_ret)
+        wealth_index = (1.0 + port_weekly_ret).cumprod()
+        total_return = wealth_index.iloc[-1] - 1.0
+        annualized_return = (wealth_index.iloc[-1]) ** (52.0 / n_weeks) - 1.0 if n_weeks > 0 else np.nan
+
+        # Annualisierte Sharpe Ratio
+        sharpe_ratio = (
+            (annualized_return - risk_free_rate) / portfolio_volatility
+            if portfolio_volatility > 0
+            else np.nan
+        )
+
+        # Maximum Drawdown (negativer Wert, z. B. -0.18 für -18 % Rückgang vom Höchststand)
+        running_max = wealth_index.cummax()
+        drawdowns = (wealth_index - running_max) / running_max
+        max_drawdown = float(drawdowns.min())
+        # --- Neu: Paarweise Korrelationen innerhalb des Portfolios ---
+        corr_matrix = portfolio_returns.corr().to_numpy(dtype=float)
+        triu_idx = np.triu_indices(actual_num_assets, k=1)
+        pairwise_corrs = corr_matrix[triu_idx]
+        pairwise_corrs = pairwise_corrs[np.isfinite(pairwise_corrs)]
+
+        mean_pairwise_corr = float(np.mean(pairwise_corrs)) if len(pairwise_corrs) > 0 else np.nan
+        median_pairwise_corr = float(np.median(pairwise_corrs)) if len(pairwise_corrs) > 0 else np.nan
+        max_pairwise_corr = float(np.max(pairwise_corrs)) if len(pairwise_corrs) > 0 else np.nan
+        mean_abs_pairwise_corr = float(np.mean(np.abs(pairwise_corrs))) if len(pairwise_corrs) > 0 else np.nan
+
+        return {
+        "diversification_ratio": float(div_ratio),
+        "portfolio_volatility_annual": float(portfolio_volatility),
+        "weighted_avg_volatility_annual": float(weighted_vol_sum),
+        "annualized_return": float(annualized_return),
+        "total_return": float(total_return),
+        "sharpe_ratio": float(sharpe_ratio),
+        "max_drawdown": float(max_drawdown),
+        "mean_pairwise_corr": mean_pairwise_corr,
+        "median_pairwise_corr": median_pairwise_corr,
+        "max_pairwise_corr": max_pairwise_corr,
+        "mean_abs_pairwise_corr": mean_abs_pairwise_corr,
+        "selected_tickers": selected_tickers,
+        }
+
+    def portfolio_correlation_metrics(
+        returns: pd.DataFrame,
+        tickers: list,
+    ):
+        selected_tickers = list(tickers)
+        actual_num_assets = len(selected_tickers)
+
+        portfolio_returns = returns[selected_tickers]
+
+        # Paarweise Pearson-Korrelationsmatrix (N x N) auf den Evaluierungs-Renditen
+        corr_matrix = portfolio_returns.corr().to_numpy(dtype=float)
+
+        # Nur die oberen Dreieckselemente ohne Diagonale (N * (N - 1) / 2 eindeutige Paare)
+        triu_idx = np.triu_indices(actual_num_assets, k=1)
+        pairwise_corrs = corr_matrix[triu_idx]
+        pairwise_corrs = pairwise_corrs[np.isfinite(pairwise_corrs)]
+
+        mean_pairwise_corr = float(np.mean(pairwise_corrs)) if len(pairwise_corrs) > 0 else np.nan
+        median_pairwise_corr = float(np.median(pairwise_corrs)) if len(pairwise_corrs) > 0 else np.nan
+        std_pairwise_corr = float(np.std(pairwise_corrs)) if len(pairwise_corrs) > 0 else np.nan
+        min_pairwise_corr = float(np.min(pairwise_corrs)) if len(pairwise_corrs) > 0 else np.nan
+        max_pairwise_corr = float(np.max(pairwise_corrs)) if len(pairwise_corrs) > 0 else np.nan
+        mean_abs_pairwise_corr = float(np.mean(np.abs(pairwise_corrs))) if len(pairwise_corrs) > 0 else np.nan
+
+        return {
+            "mean_pairwise_corr": mean_pairwise_corr,
+            "median_pairwise_corr": median_pairwise_corr,
+            "std_pairwise_corr": std_pairwise_corr,
+            "min_pairwise_corr": min_pairwise_corr,
+            "max_pairwise_corr": max_pairwise_corr,
+            "mean_abs_pairwise_corr": mean_abs_pairwise_corr,
+            "n_pairs": int(len(pairwise_corrs)),
+            "selected_tickers": selected_tickers,
+        }
